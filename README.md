@@ -16,7 +16,7 @@ the public availability counters.
 
 or locally:
 
-    npm install && npm run build:core
+    npm ci && npm run build:core
     DATABASE_URL=postgres://… SEED_DEMO=true npm run build -w @reserveos/api && npm start -w @reserveos/api
     npm run dev -w @reserveos/web
 
@@ -36,7 +36,17 @@ or locally:
 
 ## Checks
 
-    npm run lint && npm run typecheck && npm test
+Use Node 20 and a dedicated PostgreSQL 16 test database. The test role needs permission to
+create schemas. Each integration test creates a private schema, uses it on every connection
+and drops it during cleanup. Tests fail if `DATABASE_URL` is missing.
+
+    npm ci
+    docker run --rm -d --name reserveos-test -p 127.0.0.1:5433:5432 -e POSTGRES_PASSWORD=x postgres:16
+    # Wait until PostgreSQL accepts connections
+    docker exec reserveos-test pg_isready -h 127.0.0.1 -U postgres
+    export DATABASE_URL=postgres://postgres:x@127.0.0.1:5433/postgres
+    npm run lint && npm run typecheck && npm test && npm run build
+    docker stop reserveos-test
 
 ## Your task
 
