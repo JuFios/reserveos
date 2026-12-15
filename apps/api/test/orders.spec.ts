@@ -96,3 +96,63 @@ describe('HTTP holds', () => {
     expect(published).toHaveBeenCalledTimes(1);
   });
 });
+
+it('starts the full TTL after waiting for seats and uses database time to admit payment', async () => {
+  const f = await startReservations();
+  const blocker = await f.pool.connect();
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_600_000);
+  try {
+    const { eventId, seatIds } = await f.createEvent(1, 1);
+    await blocker.query('BEGIN');
+    await blocker.query('SELECT id FROM seats FOR UPDATE');
+    const request = f.post(`/events/${eventId}/holds`, { email: 'a@x.io', seatIds });
+    let earliest: number;
+    try {
+      const deadline = performance.now() + 2500;
+      while (!(await blocker.query('SELECT pid FROM pg_locks WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))')).rowCount) {
+        if (performance.now() > deadline) throw new Error('No seat lock wait');
+        await delay(10);
+      }
+      earliest = (await blocker.query('SELECT clock_timestamp() AS t')).rows[0].t.getTime();
+    } finally {
+      await blocker.query('ROLLBACK');
+      await request;
+    }
+    const { orderId, expiresAt } = await (await request).json();
+    const { rows: [saved] } = await blocker.query('SELECT clock_timestamp() AS t, expires_at FROM orders');
+    expect(saved.expires_at.toISOString()).toBe(expiresAt);
+    expect(saved.expires_at.getTime()).toBeGreaterThanOrEqual(earliest + 600000);
+    expect(saved.expires_at.getTime()).toBeLessThanOrEqual(saved.t.getTime() + 600000);
+    expect((await f.post(`/orders/${orderId}/pay`, { token: 'tok_ok' })).status).toBe(201);
+
+    clock.mockReturnValue(earliest - 3_600_000);
+    const second = await f.createEvent(1, 1);
+    const res = await f.post(`/events/${second.eventId}/holds`, { email: 'b@x.io', seatIds: second.seatIds });
+    const expired = await res.json();
+    await blocker.query("UPDATE orders SET expires_at=now()-interval '1 second' WHERE id=$1", [expired.orderId]);
+    expect((await f.post(`/orders/${expired.orderId}/pay`, { token: 'tok_ok' })).status).toBe(410);
+    expect((await blocker.query('SELECT * FROM provider_charges')).rowCount).toBe(1);
+  } finally {
+    clock.mockRestore();
+    blocker.release();
+    await f.close();
+  }
+});
+
+it('publishes committed holds with ten concurrent clients', async () => {
+  const f = await startReservations();
+  const reads: Promise<number | null>[] = [];
+  try {
+    jest.spyOn(f.app.get(StreamService), 'publish').mockImplementation(eventId => {
+      reads.push(f.pool.query(`SELECT id FROM audit_log WHERE type='seat.held' AND event_id=$1`, [eventId]).then(r => r.rowCount));
+    });
+    const events = await Promise.all(Array.from({ length: 10 }, () => f.createEvent(1, 1)));
+    const responses = await Promise.all(events.map(e =>
+      f.post(`/events/${e.eventId}/holds`, { email: 'a@x.io', seatIds: e.seatIds })));
+    expect(responses.map(r => r.status)).toEqual(Array(10).fill(201));
+    expect(await Promise.all(reads)).toEqual(Array(10).fill(1));
+  } finally {
+    jest.restoreAllMocks();
+    await f.close();
+  }
+});

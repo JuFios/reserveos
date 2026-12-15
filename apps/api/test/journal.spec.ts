@@ -38,6 +38,9 @@ it.each(['held', 'released', 'sold'])('rolls back the seat change if seat.%s can
     : type === 'sold' ? await pay(f, order.orderId) : await f.post(`/orders/${order.orderId}/cancel`, {});
   expect(response.status).toBe(500);
   expect(await snapshot()).toEqual(before);
+  if (type === 'held') {
+    for (const table of ['orders', 'order_items']) expect((await f.pool.query(`SELECT * FROM ${table}`)).rows).toEqual([]);
+  }
   if (type === 'released') expect((await (await f.get(`/orders/${order.orderId}`)).json()).status).toBe('held');
 });
 

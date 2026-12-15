@@ -50,6 +50,21 @@ demand, eight seats with the fee cost at most 124,200,000 cents, within PostgreS
 the starter byte checksum and structure. A separate test upgrades both empty and
 populated schemas through every version twice.
 
+Migration `003` requires UTF-8 and the ICU root collation `und-x-icu`. It trims
+the ECMAScript whitespace set and lowercases legacy and new addresses with this
+explicit collation, independent of database locale. The API refuses an address
+if Node and PostgreSQL disagree on its normalized spelling. A CHECK requires
+canonical, valid addresses. Use compatible ICU versions when upgrading.
+
+The migration rejects malformed addresses, held orders with missing items,
+nonpositive prices or inconsistent totals, cross-event items and duplicate active
+ownership. Inspect the reported constraint and compare orders, items and payments
+against verified records. Correct the source data and retry startup. Never guess
+an owner or delete disputed purchases. Only disposable demo data can be recreated.
+After validation, active items rebuild the map. Paid seats become sold, other
+active seats become held, and unowned seats become available. Historical charges
+and item prices stay unchanged, even when an old paid total differs.
+
 ## API
 
 Event creation requires a name of 1–200 characters without NUL, 1–26 rows,
@@ -158,3 +173,37 @@ A failure rolls back that order and the cursor moves on, even past 51 failures.
 A one-second transaction-local lock timeout also lets the scan move past a
 blocked order. The next scheduled run retries it. Ticks default to one second and skip a busy
 worker. A hold can still expire while payment is in progress.
+
+### Simultaneous and partial holds
+
+Run `npm test -w @reserveos/api -- --runInBand orders.spec ownership.spec`.
+Twenty simultaneous requests got 20 successes for one seat. Opposite eight-seat
+requests got two orders with 16 items. Rejecting the second item left one order
+and one item committed. These outcomes allow overselling and incomplete purchases.
+
+**Hold decision (section 3.3.1)**. A single READ COMMITTED transaction locks
+requested seats in ascending numeric ID order. It checks all rows after waiting,
+prices them and writes the order, items, seat map and journal on one connection.
+Opposite input orders take the same locks. The database clock starts the ten
+minutes after lock acquisition and decides payment admission and expiry.
+
+A partial unique index allows at most one active item per seat. Composite foreign
+keys require both the order and the seat to belong to the item's event. The order
+also supplies its address and generated activity flag. Status changes cascade to
+the items. Expired, failed and cancelled orders retain history without blocking
+resale. New statuses keep ownership by default. Locks alone leave other writers
+unchecked. SERIALIZABLE would require coordinated retries under contention.
+
+Each hold commits all seats or none. A lost response can leave a successful hold
+in place until expiry because holds have no idempotency key. The display counter
+never decides admission.
+
+### The concurrency test ran sequentially
+
+Run `npm test -w @reserveos/api -- --runInBand orders.spec -t "at once"`.
+The starter mock passed while the simultaneous HTTP test returned 20 winners.
+Sequential calls could never expose the interval between the read and write.
+The replacement waits for at least two blocked PostgreSQL sessions, then
+requires one 201, nineteen 409s and one matching owner, item and journal entry.
+A delay alone would make the race machine-dependent. The original nine-seat
+rejection test remains in place.

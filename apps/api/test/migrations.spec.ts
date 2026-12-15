@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Pool } from 'pg';
 import { migrate } from '../src/migrations';
+import { hold, pay, startReservations } from './support/reservations';
 import { createTestDatabase } from './support/database';
 
 const migrations = join(__dirname, '../migrations');
@@ -183,4 +184,138 @@ describe('migration history', () => {
     await expect(run()).rejects.toThrow(/3/);
     expect(await versions()).toEqual([1, 3]);
   });
+});
+
+async function legacyDatabase() {
+  const db = await createTestDatabase();
+  try {
+    await upgrade(db.pool, 2);
+    await db.pool.query(`
+      INSERT INTO events(name, base_price_cents) VALUES ('First', 5000), ('Other', 5000);
+      INSERT INTO seats(event_id, label) SELECT 1, 'A' || i FROM generate_series(1,12) i;
+      INSERT INTO seats(event_id, label) VALUES (2,'B1');
+      UPDATE seats SET status='held', order_id=999 WHERE id=12`);
+    return db;
+  } catch (error) {
+    await db.close();
+    throw error;
+  }
+}
+
+async function legacyOrder(pool: Pool, email: string, seats: number[], total = 5175, status = 'held') {
+  const { rows: [order] } = await pool.query(`
+    INSERT INTO orders(event_id, email, status, total_cents, expires_at)
+    VALUES (1,$1,$2,$3,now() + interval '1 hour') RETURNING id`, [email, status, total]);
+  await pool.query(`INSERT INTO order_items SELECT $1, unnest($2::bigint[]), 5000`, [order.id, seats]);
+  return order.id;
+}
+
+async function snapshot(pool: Pool) {
+  const schema = await describeSchema(pool);
+  const data = [];
+  for (const table of ['schema_migrations', 'orders', 'order_items', 'seats']) {
+    data.push((await pool.query(`SELECT * FROM ${table} ORDER BY 1,2`)).rows);
+  }
+  return { schema, data };
+}
+
+async function expectRollback(pool: Pool, version: number, diagnostic: string) {
+  const before = await snapshot(pool);
+  await expect(upgrade(pool, version)).rejects.toMatchObject({
+    message: `Migration ${version === 3 ? '003_active_seats' : '004_customer_slots'}.sql failed (${diagnostic})`,
+  });
+  expect(await history(pool)).toEqual(version === 3 ? [1, 2] : [1, 2, 3]);
+  expect(await snapshot(pool)).toEqual(before);
+}
+
+it.each([
+  ['empty hold', '23514 orders_held_quote_complete', 'DELETE FROM order_items',
+    'INSERT INTO order_items VALUES (1,1,5000),(1,2,5000)'],
+  ['missing item', '23514 orders_held_quote_complete', 'DELETE FROM order_items WHERE seat_id=2',
+    'INSERT INTO order_items VALUES (1,2,5000)'],
+  ['zero price', '23514 orders_held_quote_complete', 'UPDATE order_items SET price_cents=0 WHERE seat_id=1',
+    'UPDATE order_items SET price_cents=5000'],
+  ['wrong event', '23503 order_items_seat_event_fk', 'UPDATE order_items SET seat_id=13 WHERE seat_id=1',
+    'UPDATE order_items SET seat_id=1 WHERE seat_id=13'],
+  ['oversale', '23505 order_items_active_seat', "UPDATE orders SET status='paid' WHERE id=2",
+    "UPDATE orders SET status='cancelled' WHERE id=2"],
+])('refuses 003 for %s and retries after repair', async (_, diagnostic, damage, repair) => {
+  const { pool, close } = await legacyDatabase();
+  try {
+    await legacyOrder(pool, ' A@X.io ', [1, 2], 10350);
+    await legacyOrder(pool, 'b@x.io', [1], 5201, 'cancelled');
+    await pool.query(damage);
+    await expectRollback(pool, 3, diagnostic);
+    await pool.query(repair);
+    await upgrade(pool, 3);
+    await upgrade(pool, 3);
+    expect(await history(pool)).toEqual([1, 2, 3]);
+  } finally {
+    await close();
+  }
+});
+
+it('canonicalizes valid historical addresses and rejects invalid or noncanonical writes', async () => {
+  const cases: [string, string | null][] = JSON.parse(await readFile(
+    join(__dirname, '../../../packages/reserve-core/test/fixtures/email-cases.json'), 'utf8',
+  ));
+  const { pool, close } = await legacyDatabase();
+  try {
+    for (const [input, canonical] of cases) {
+      if (canonical) await legacyOrder(pool, input, [], 0, 'cancelled');
+    }
+    const id = await legacyOrder(pool, 'valid@example.com', [1]);
+    for (const [input, canonical] of cases) {
+      if (canonical) continue;
+      await pool.query('UPDATE orders SET email=$1 WHERE id=$2', [input, id]);
+      await expectRollback(pool, 3, '23514 orders_email_canonical');
+    }
+    await pool.query("UPDATE orders SET email='valid@example.com' WHERE id=$1", [id]);
+    await upgrade(pool, 3);
+    const saved = await pool.query("SELECT email FROM orders WHERE status='cancelled' ORDER BY id");
+    expect(saved.rows.map(r => r.email)).toEqual(cases.map(c => c[1]).filter(Boolean));
+    for (const [input, canonical] of cases) {
+      if (input === canonical) continue;
+      await expect(pool.query('UPDATE orders SET email=$1 WHERE id=$2', [input, id]))
+        .rejects.toMatchObject({ code: '23514', constraint: 'orders_email_canonical' });
+    }
+  } finally {
+    await close();
+  }
+}, 15000);
+
+it('repairs stale maps from active items and preserves historical amounts and inactive rows', async () => {
+  const { pool, close } = await legacyDatabase();
+  try {
+    await legacyOrder(pool, 'paid@example.com', [1], 5201, 'paid');
+    await legacyOrder(pool, 'expired@example.com', [2], 5175, 'expired');
+    await legacyOrder(pool, 'a@example.com', [3], 5175, 'paying');
+    await legacyOrder(pool, 'b@example.com', [4], 5175, 'payment_pending');
+    await pool.query("UPDATE seats SET status='held', order_id=2 WHERE id=2");
+    await upgrade(pool, 3);
+    const items = await pool.query(`
+      SELECT s.status, s.order_id, i.active, i.price_cents, o.total_cents FROM order_items i
+      JOIN orders o ON o.id=i.order_id JOIN seats s ON s.id=i.seat_id ORDER BY s.id`);
+    expect(items.rows).toEqual([
+      { status: 'sold', order_id: '1', active: true, price_cents: 5000, total_cents: 5201 },
+      { status: 'available', order_id: null, active: false, price_cents: 5000, total_cents: 5175 },
+      { status: 'held', order_id: '3', active: true, price_cents: 5000, total_cents: 5175 },
+      { status: 'held', order_id: '4', active: true, price_cents: 5000, total_cents: 5175 },
+    ]);
+  } finally {
+    await close();
+  }
+});
+
+it('charges a complete pre-upgrade hold at its stored total after demand changes', async () => {
+  const db = await legacyDatabase();
+  const id = await legacyOrder(db.pool, 'a@x.io', [1, 2], 10350);
+  const f = await startReservations(Promise.resolve(db));
+  try {
+    await hold(f, { eventId: 1, seatIds: ['3'] }, 'b@x.io');
+    expect((await pay(f, Number(id))).status).toBe(201);
+    expect((await f.pool.query('SELECT amount_cents FROM provider_charges')).rows).toEqual([{ amount_cents: 10350 }]);
+  } finally {
+    await f.close();
+  }
 });

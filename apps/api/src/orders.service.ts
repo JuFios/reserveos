@@ -13,10 +13,10 @@ export class OrdersService {
     private readonly streams: StreamService,
   ) {}
 
-  private async currentPrices(eventId: number, seatCount: number): Promise<number[]> {
-    const { rows: ev } = await this.db.pool.query<{ base_price_cents: number }>(`SELECT base_price_cents FROM events WHERE id = $1`, [eventId]);
+  private async currentPrices(client: PoolClient, eventId: number, seatCount: number): Promise<number[]> {
+    const { rows: ev } = await client.query<{ base_price_cents: number }>(`SELECT base_price_cents FROM events WHERE id = $1`, [eventId]);
     if (!ev.length) throw new NotFoundException('event');
-    const { rows } = await this.db.pool.query<{ total: string; sold: string }>(
+    const { rows } = await client.query<{ total: string; sold: string }>(
       `SELECT count(*) AS total, count(*) FILTER (WHERE status <> 'available') AS sold FROM seats WHERE event_id = $1`,
       [eventId],
     );
@@ -30,34 +30,45 @@ export class OrdersService {
     const email = normalizeEmail(rawEmail);
     if (!email) throw new BadRequestException('Enter a valid email address');
 
-    const { rows: seats } = await this.db.pool.query<{ id: string; status: string }>(
-      `SELECT id, status FROM seats WHERE event_id = $1 AND id = ANY($2)`,
-      [eventId, seatIds],
-    );
-    if (seats.length !== seatIds.length) throw new NotFoundException('seat');
-    if (seats.some((s) => s.status !== 'available')) throw new ConflictException('seat not available');
-
-    const prices = await this.currentPrices(eventId, seatIds.length);
-    const quote = orderTotal(prices);
-    const expiresAt = new Date(Date.now() + HOLD_TTL_MS);
-    const { rows } = await this.db.pool.query<{ id: string }>(
-      `INSERT INTO orders (event_id, email, status, total_cents, expires_at) VALUES ($1, $2, 'held', $3, $4) RETURNING id`,
-      [eventId, email, quote.totalCents, expiresAt],
-    );
-    const orderId = Number(rows[0].id);
-    for (let i = 0; i < seatIds.length; i++) {
-      await this.db.pool.query(`INSERT INTO order_items (order_id, seat_id, price_cents) VALUES ($1, $2, $3)`, [orderId, seatIds[i], prices[i]]);
-    }
-    const changed = await this.db.tx(async client => {
-      const { rows } = await client.query(
-        `UPDATE seats SET status = 'held', order_id = $1 WHERE id = ANY($2) AND status = 'available' RETURNING id`,
-        [orderId, seatIds],
+    const hold = await this.db.tx(async client => {
+      const { rows: [identity] } = await client.query('SELECT canonical_order_email($1) AS email', [rawEmail]);
+      if (identity.email !== email) throw new BadRequestException('Unsupported email casing');
+      const { rows: seats } = await client.query<{ id: string; status: string }>(
+        `SELECT id, status FROM seats WHERE event_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE`,
+        [eventId, seatIds],
       );
-      if (rows.length) await this.audit(client, eventId, 'seat.held', { orderId, count: rows.length });
-      return rows.length;
+      if (seats.length !== seatIds.length) throw new NotFoundException('seat');
+      if (seats.some(s => s.status !== 'available')) throw new ConflictException('seat not available');
+
+      const prices = await this.currentPrices(client, eventId, seats.length);
+      const quote = orderTotal(prices);
+      const { rows: [order] } = await client.query<{ id: string; expires_at: Date }>(
+        `INSERT INTO orders (event_id, email, status, total_cents, expires_at)
+         VALUES ($1, $2, 'held', $3, clock_timestamp() + $4 * interval '1 millisecond')
+         RETURNING id, expires_at`, [eventId, identity.email, quote.totalCents, HOLD_TTL_MS],
+      );
+      const orderId = Number(order.id);
+      for (const [i, seat] of seats.entries()) {
+        const inserted = await client.query(
+          `INSERT INTO order_items (order_id, seat_id, price_cents, event_id, email, active)
+           VALUES ($1, $2, $3, $4, $5, true)`, [order.id, seat.id, prices[i], eventId, identity.email],
+        );
+        if (inserted.rowCount !== 1) throw new ConflictException('seat not available');
+      }
+      const changed = await client.query(
+        `UPDATE seats SET status = 'held', order_id = $1
+         WHERE event_id = $2 AND id = ANY($3) AND status = 'available' RETURNING id`, [order.id, eventId, seatIds],
+      );
+      if (changed.rows.length !== seats.length) throw new ConflictException('seat not available');
+      await this.audit(client, eventId, 'seat.held', { orderId, count: changed.rows.length });
+      return { orderId, expiresAt: order.expires_at, ...quote };
+    }).catch((error: unknown) => {
+      const { code, constraint } = error as { code?: string; constraint?: string };
+      if (code === '23505' && constraint === 'order_items_active_seat') throw new ConflictException('seat not available');
+      throw error;
     });
-    if (changed) this.streams.publish(eventId);
-    return { orderId, expiresAt, ...quote };
+    this.streams.publish(eventId);
+    return hold;
   }
 
   async pay(orderId: number, token: string, idempotencyKey: string | undefined) {
@@ -65,14 +76,14 @@ export class OrdersService {
       const prior = await this.db.pool.query<{ response: unknown }>(`SELECT response FROM idempotency_keys WHERE key = $1`, [idempotencyKey]);
       if (prior.rowCount) return prior.rows[0].response;
     }
-    const { rows } = await this.db.pool.query<{ id: string; event_id: number; status: string; total_cents: number; expires_at: Date }>(
-      `SELECT id, event_id, status, total_cents, expires_at FROM orders WHERE id = $1`,
+    const { rows } = await this.db.pool.query<{ id: string; event_id: number; status: string; total_cents: number; expired: boolean }>(
+      `SELECT id, event_id, status, total_cents, expires_at < clock_timestamp() AS expired FROM orders WHERE id = $1`,
       [orderId],
     );
     if (!rows.length) throw new NotFoundException();
     const order = rows[0];
     if (order.status !== 'held') throw new ConflictException(`order is ${order.status}`);
-    if (order.expires_at.getTime() < Date.now()) throw new GoneException('hold expired');
+    if (order.expired) throw new GoneException('hold expired');
 
     const { rows: items } = await this.db.pool.query<{ seat_id: string }>(`SELECT seat_id FROM order_items WHERE order_id = $1`, [orderId]);
     const totalCents = order.total_cents;
