@@ -14,11 +14,33 @@ the public availability counters.
 
     docker compose up --build        # web :3000, api :3001, postgres :5432
 
-or locally:
+Or use Node 20 with a running PostgreSQL 16 database. For the database provided by Compose, run
+`docker compose up -d --wait postgres` and use the following commands in separate API and web terminals.
 
     npm ci && npm run build:core
-    DATABASE_URL=postgres://… SEED_DEMO=true npm run build -w @reserveos/api && npm start -w @reserveos/api
+    npm run build -w @reserveos/api
+    DATABASE_URL=postgres://reserve:reserve@localhost:5432/reserve SEED_DEMO=true npm start -w @reserveos/api
+
+    # Web
     npm run dev -w @reserveos/web
+
+## Database migrations
+
+The API applies numbered SQL files from `apps/api/migrations` before starting background jobs
+or accepting requests. A PostgreSQL session advisory lock serializes startup across API instances
+in the same database. It covers migrations and the optional demo seed. With `SEED_DEMO=true`,
+an empty events table gets one Summer Fest event, its seats and availability in one transaction.
+
+`001_starter.sql` creates the original tables on an empty database and preserves existing starter
+data. This assumes an unmodified starter schema. The checksums verify file history, not manual
+schema edits. Each file and its `schema_migrations` record (version, SHA-256 and application time)
+commit together. Use a new `<number>_<description>.sql` file with a higher version for each change.
+Keep transaction control out of these files.
+
+If a migration fails, startup stops. Earlier versions remain committed. Check the reported file,
+SQLSTATE and constraint when available, correct the cause and restart. For missing, changed or
+out-of-order applied migrations, restore the original files byte for byte. Resolve duplicate
+versions before retrying. Apply corrections to committed migrations in a new file.
 
 ## API
 
