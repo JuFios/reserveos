@@ -14,7 +14,8 @@ the public availability counters.
 
     docker compose up --build        # web :3000, api :3001, postgres :5432
 
-Or use Node 20 with a running PostgreSQL 16 database. For the database provided by Compose, run
+For local development, use Node.js 24 LTS and PostgreSQL 16. With nvm, run `nvm install`
+from the repository root, then `nvm use` in each terminal. For the database provided by Compose, run
 `docker compose up -d --wait postgres` and use the following commands in separate API and web terminals.
 
     npm ci && npm run build:core
@@ -58,7 +59,7 @@ versions before retrying. Apply corrections to committed migrations in a new fil
 
 ## Checks
 
-Use Node 20 and a dedicated PostgreSQL 16 test database. The test role needs permission to
+Use Node.js 24 LTS and a dedicated PostgreSQL 16 test database. The test role needs permission to
 create schemas. Each integration test creates a private schema, uses it on every connection
 and drops it during cleanup. Tests fail if `DATABASE_URL` is missing.
 
