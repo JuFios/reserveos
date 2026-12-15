@@ -90,7 +90,13 @@ export class ApiController {
     @Body() body: { name: string; rows: number; cols: number; basePriceCents: number },
   ) {
     requireAdmin(key);
-    return { id: await this.db.createEvent(body.name, body.rows, body.cols, body.basePriceCents) };
+    const { name, rows, cols, basePriceCents } = body ?? {};
+    const inRange = (value: number, max: number) => Number.isInteger(value) && value >= 1 && value <= max;
+    if (typeof name !== 'string' || !name.length || Array.from(name).length > 200 || name.includes('\0') ||
+        !inRange(rows, 26) || !inRange(cols, 200) || !inRange(basePriceCents, 10_000_000)) {
+      throw new BadRequestException('invalid event');
+    }
+    return { id: await this.db.createEvent(name, rows, cols, basePriceCents) };
   }
 
   @Post('admin/projector/run')

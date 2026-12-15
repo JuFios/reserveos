@@ -43,7 +43,17 @@ SQLSTATE and constraint when available, correct the cause and restart. For missi
 out-of-order applied migrations, restore the original files byte for byte. Resolve duplicate
 versions before retrying. Apply corrections to committed migrations in a new file.
 
+Migration `002` requires a base price of 1–10,000,000 cents. Correct invalid prices
+from verified records before retrying. Existing totals stay intact. Even at maximum
+demand, eight seats with the fee cost at most 124,200,000 cents, within PostgreSQL
+`integer` range. The frozen schema test runs through 001 alone to keep comparing
+the starter byte checksum and structure. A separate test upgrades both empty and
+populated schemas through every version twice.
+
 ## API
+
+Event creation requires a name of 1–200 characters without NUL, 1–26 rows,
+1–200 columns and a base price in the range above. Numeric fields must be integers.
 
 | Method | Path | Purpose |
 |---|---|---|

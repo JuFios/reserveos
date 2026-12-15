@@ -1,13 +1,35 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Pool } from 'pg';
-import { Db } from '../src/db';
 import { migrate } from '../src/migrations';
 import { createTestDatabase } from './support/database';
 
 const migrations = join(__dirname, '../migrations');
+
+async function upgrade(pool: Pool, through?: number) {
+  const dir = through ? await mkdtemp(join(tmpdir(), 'migration-prefix-')) : migrations;
+  try {
+    if (through) {
+      for (const file of await readdir(migrations)) {
+        if (Number(file.split('_')[0]) <= through) await copyFile(join(migrations, file), join(dir, file));
+      }
+    }
+    const client = await pool.connect();
+    try {
+      await migrate(client, dir);
+    } finally {
+      client.release();
+    }
+  } finally {
+    if (through) await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function history(pool: Pool) {
+  return (await pool.query('SELECT version FROM schema_migrations ORDER BY version')).rows.map(r => r.version);
+}
 
 async function describeSchema(pool: Pool) {
   const columns = await pool.query(`
@@ -36,22 +58,13 @@ it('records migration 1 on empty and populated databases without changing the st
     const fresh = await createTestDatabase();
     try {
       for (const db of [fresh, starter]) {
-        const env = jest.replaceProperty(process, 'env', {
-          ...process.env, DATABASE_URL: db.connectionString, SEED_DEMO: 'false',
-        });
-        const service = new Db();
-        try {
-          await service.onModuleInit();
-          const history = await db.pool.query('SELECT version, checksum, applied_at FROM schema_migrations');
-          const sql = await readFile(join(migrations, '001_starter.sql'));
-          expect(history.rows).toEqual([{
-            version: 1, checksum: createHash('sha256').update(sql).digest('hex'), applied_at: expect.any(Date),
-          }]);
-          expect(await describeSchema(db.pool)).toEqual(baseline);
-        } finally {
-          env.restore();
-          await service.onModuleDestroy();
-        }
+        await upgrade(db.pool, 1);
+        const applied = await db.pool.query('SELECT version, checksum, applied_at FROM schema_migrations');
+        const sql = await readFile(join(migrations, '001_starter.sql'));
+        expect(applied.rows).toEqual([{
+          version: 1, checksum: createHash('sha256').update(sql).digest('hex'), applied_at: expect.any(Date),
+        }]);
+        expect(await describeSchema(db.pool)).toEqual(baseline);
       }
       expect((await starter.pool.query('SELECT * FROM events')).rows)
         .toEqual([{ id: 1, name: 'Original', base_price_cents: 1200 }]);
@@ -60,6 +73,47 @@ it('records migration 1 on empty and populated databases without changing the st
     }
   } finally {
     await starter.close();
+  }
+});
+
+it('upgrades empty and populated databases to the same schema exactly once', async () => {
+  const fresh = await createTestDatabase();
+  try {
+    const populated = await createTestDatabase();
+    try {
+      await upgrade(populated.pool, 1);
+      await populated.pool.query("INSERT INTO events(name, base_price_cents) VALUES ('Original', 5000)");
+      const versions = (await readdir(migrations)).filter(file => file.endsWith('.sql')).map(file => Number(file.split('_')[0]));
+      for (const { pool } of [fresh, populated]) {
+        await upgrade(pool);
+        await upgrade(pool);
+        expect(await history(pool)).toEqual(versions.sort((a, b) => a - b));
+      }
+      expect(await describeSchema(populated.pool)).toEqual(await describeSchema(fresh.pool));
+      expect((await populated.pool.query('SELECT name FROM events')).rows).toEqual([{ name: 'Original' }]);
+    } finally {
+      await populated.close();
+    }
+  } finally {
+    await fresh.close();
+  }
+});
+
+it('stops at 001 for an invalid price and retries after correction', async () => {
+  const { pool, close } = await createTestDatabase();
+  try {
+    await upgrade(pool, 1);
+    await pool.query(`INSERT INTO events(name, base_price_cents) VALUES ('Legacy', 0);
+      INSERT INTO orders(event_id, email, status, total_cents, expires_at)
+      VALUES (1,'a@b.c','cancelled',123,now())`);
+    await expect(upgrade(pool)).rejects.toThrow(/002_event_prices.sql.*23514 events_base_price_range/);
+    expect(await history(pool)).toEqual([1]);
+    expect((await pool.query('SELECT total_cents FROM orders')).rows).toEqual([{ total_cents: 123 }]);
+    await pool.query('UPDATE events SET base_price_cents = 100');
+    await upgrade(pool, 2);
+    expect(await history(pool)).toEqual([1, 2]);
+  } finally {
+    await close();
   }
 });
 
