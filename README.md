@@ -98,3 +98,19 @@ adapter and updated IDs so both original assertions still ran against this chang
 The debit and paid order update are still separate from the sale. Recovery belongs
 to the payment saga. Event capacity, historical baselines and projector correctness
 remain open. Outbox entries have no delivery worker.
+
+### The charge exceeded the quote
+
+Run `npm test -w @reserveos/api -- --runInBand quote.spec`. The two demand cases
+quoted 5,175 cents. Repricing counted the customer's own seats and charged 5,201
+even without another buyer, or 7,504 after eight more holds. The half-cent case
+stored 195 instead of 196. Payment now uses the stored order total for the debit,
+receipt and outbox. Recalculation changes the agreement, trusting a client total
+allows underpayment, and a separate quote table would duplicate the stored prices.
+
+**Pricing decision (section 3.3.6)**. At hold time, round each seat to the nearest cent,
+halves up, using `base × (2 × capacity + taken) / (2 × capacity)`. Count held and
+sold seats before this hold. Round the fee once on the subtotal at 35/1000, also
+half up. With base 170 and three of ten taken, 195.5 becomes 196, plus 7 gives
+203 cents. All products and divisions use integers. Simultaneous holds may see
+the same demand. Each keeps its own quote.

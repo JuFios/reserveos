@@ -20,8 +20,8 @@ export class OrdersService {
       `SELECT count(*) AS total, count(*) FILTER (WHERE status <> 'available') AS sold FROM seats WHERE event_id = $1`,
       [eventId],
     );
-    const ratio = Number(rows[0].sold) / Number(rows[0].total);
-    return Array.from({ length: seatCount }, () => seatPrice(ev[0].base_price_cents, ratio));
+    const price = seatPrice(ev[0].base_price_cents, Number(rows[0].sold), Number(rows[0].total));
+    return Array(seatCount).fill(price);
   }
 
   async hold(eventId: number, email: string, seatIds: number[]) {
@@ -65,8 +65,8 @@ export class OrdersService {
       const prior = await this.db.pool.query<{ response: unknown }>(`SELECT response FROM idempotency_keys WHERE key = $1`, [idempotencyKey]);
       if (prior.rowCount) return prior.rows[0].response;
     }
-    const { rows } = await this.db.pool.query<{ id: string; event_id: number; status: string; expires_at: Date }>(
-      `SELECT id, event_id, status, expires_at FROM orders WHERE id = $1`,
+    const { rows } = await this.db.pool.query<{ id: string; event_id: number; status: string; total_cents: number; expires_at: Date }>(
+      `SELECT id, event_id, status, total_cents, expires_at FROM orders WHERE id = $1`,
       [orderId],
     );
     if (!rows.length) throw new NotFoundException();
@@ -75,8 +75,7 @@ export class OrdersService {
     if (order.expires_at.getTime() < Date.now()) throw new GoneException('hold expired');
 
     const { rows: items } = await this.db.pool.query<{ seat_id: string }>(`SELECT seat_id FROM order_items WHERE order_id = $1`, [orderId]);
-    const prices = await this.currentPrices(order.event_id, items.length);
-    const { totalCents } = orderTotal(prices);
+    const totalCents = order.total_cents;
 
     let chargeId: string;
     let timeout: NodeJS.Timeout | undefined;
@@ -94,7 +93,7 @@ export class OrdersService {
       clearTimeout(timeout);
     }
 
-    await this.db.pool.query(`UPDATE orders SET status = 'paid', charge_id = $2, total_cents = $3 WHERE id = $1`, [orderId, chargeId, totalCents]);
+    await this.db.pool.query(`UPDATE orders SET status = 'paid', charge_id = $2 WHERE id = $1`, [orderId, chargeId]);
     await this.db.tx(async client => {
       const paid = await client.query("SELECT id FROM orders WHERE id = $1 AND status = 'paid' FOR UPDATE", [orderId]);
       if (!paid.rowCount || !items.length) throw new ConflictException('sale no longer valid');

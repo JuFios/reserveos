@@ -14,3 +14,10 @@ describe('pricing', () => {
     expect(serviceFee(0)).toBe(0);
   });
 });
+
+it('rounds each price half up, then rounds the fee once', () => {
+  expect(seatPrice(170, 3, 10)).toBe(196);
+  expect([serviceFee(99), serviceFee(100), serviceFee(101)]).toEqual([3, 4, 4]);
+  expect(orderTotal([50, 50]).totalCents).toBe(104);
+  expect(orderTotal(Array(8).fill(seatPrice(10_000_000, 1, 1))).totalCents).toBe(124_200_000);
+});
