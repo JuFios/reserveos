@@ -69,7 +69,7 @@ it.each(['cancel', 'extend'])('rechecks a locked order when racing with %s', asy
     const run = sweep();
     try {
       const deadline = Date.now() + 2500;
-      while (true) {
+      for (;;) {
         const blocked = await blocker.query(`WITH RECURSIVE waiters(pid) AS (
           SELECT pg_backend_pid() UNION SELECT a.pid FROM pg_locks a
           JOIN waiters w ON w.pid = ANY(pg_blocking_pids(a.pid))
@@ -125,3 +125,26 @@ it('skips overlapping ticks and retries after a rejected run', async () => {
     jest.useRealTimers();
   }
 });
+
+it('moves past a long-lived lock and retries that order on the next sweep', async () => {
+  await overdue(2);
+  const blocker = await f.pool.connect();
+  try {
+    await blocker.query('BEGIN');
+    await blocker.query('SELECT id FROM orders WHERE id = 1 FOR UPDATE');
+    const run = sweep();
+    const timer = new AbortController();
+    try {
+      const result = await Promise.race([run, delay(3000, 'stalled', { signal: timer.signal })]);
+      expect(result).toBe(1);
+      expect(await outcomes()).toEqual([{ status: 'held', seat: 'held' }, { status: 'expired', seat: 'available' }]);
+    } finally {
+      timer.abort();
+      await blocker.query('ROLLBACK');
+      await run;
+    }
+    expect(await sweep()).toBe(1);
+  } finally {
+    blocker.release();
+  }
+}, 10000);

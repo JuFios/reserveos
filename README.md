@@ -138,3 +138,17 @@ then its seats by ascending ID at READ COMMITTED. The update checks the event an
 current owner again. Release, journal and offer commit together. Provider calls
 remain outside transactions. Refund amounts, repeat refunds and races during the
 provider call still need the payment saga.
+
+### Failed sweep stranded a whole batch
+
+Run `npm test -w @reserveos/api -- --runInBand expiry.spec`. Rejecting one release
+left both orders expired with held seats. A retry found zero. The overlapping
+timer test also observed two starts during one blocked run. A single transaction
+for the whole batch would still let one bad order block all others.
+
+The sweeper now scans by ID in pages of 50 and commits each expiry with its
+release. It checks held status and the database deadline again in the update.
+A failure rolls back that order and the cursor moves on, even past 51 failures.
+A one-second transaction-local lock timeout also lets the scan move past a
+blocked order. The next scheduled run retries it. Ticks default to one second and skip a busy
+worker. A hold can still expire while payment is in progress.
