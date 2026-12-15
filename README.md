@@ -74,3 +74,27 @@ and drops it during cleanup. Tests fail if `DATABASE_URL` is missing.
 ## Your task
 
 See `ЗАВДАННЯ.md`.
+
+## Found issues
+
+Run the commands below from the root after setting up the test database and running
+`npm run build:core`. Each regression also runs in `npm test`.
+
+### Detached seat journal and inaccurate counts
+
+Run `npm test -w @reserveos/api -- --runInBand journal.spec`. Rejecting each of
+`seat.held`, `seat.released` and `seat.sold` left the seat change committed. Three
+cancellations recorded three releases, and releasing one remaining seat recorded two.
+These deltas inflate availability. A delayed sale even marked a free or reassigned
+seat sold and a partial sale returned success.
+
+Each change now commits with its journal and related outbox writes. Counting
+`UPDATE ... RETURNING` rows handles retries and partial releases. Counting requested IDs
+or retrying an independent journal insert cannot establish what changed. A sale locks
+the paid order and its held seats in ID order and requires the complete set. Only a
+commit triggers a stream notification. The starter order double gained a transaction
+adapter and updated IDs so both original assertions still ran against this change.
+
+The debit and paid order update are still separate from the sale. Recovery belongs
+to the payment saga. Event capacity, historical baselines and projector correctness
+remain open. Outbox entries have no delivery worker.

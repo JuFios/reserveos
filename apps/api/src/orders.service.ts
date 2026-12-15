@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, GoneException, Injectable, NotFoundException } from '@nestjs/common';
 import { HOLD_TTL_MS, MAX_SEATS_PER_ORDER, orderTotal, seatPrice } from '@reserveos/core';
+import { PoolClient } from 'pg';
 import { Db } from './db';
 import { ProviderService } from './provider.service';
 import { StreamService } from './stream.service';
@@ -47,9 +48,15 @@ export class OrdersService {
     for (let i = 0; i < seatIds.length; i++) {
       await this.db.pool.query(`INSERT INTO order_items (order_id, seat_id, price_cents) VALUES ($1, $2, $3)`, [orderId, seatIds[i], prices[i]]);
     }
-    await this.db.pool.query(`UPDATE seats SET status = 'held', order_id = $1 WHERE id = ANY($2)`, [orderId, seatIds]);
-    await this.audit(eventId, 'seat.held', { orderId, count: seatIds.length });
-    this.streams.publish(eventId);
+    const changed = await this.db.tx(async client => {
+      const { rows } = await client.query(
+        `UPDATE seats SET status = 'held', order_id = $1 WHERE id = ANY($2) AND status = 'available' RETURNING id`,
+        [orderId, seatIds],
+      );
+      if (rows.length) await this.audit(client, eventId, 'seat.held', { orderId, count: rows.length });
+      return rows.length;
+    });
+    if (changed) this.streams.publish(eventId);
     return { orderId, expiresAt, ...quote };
   }
 
@@ -72,22 +79,36 @@ export class OrdersService {
     const { totalCents } = orderTotal(prices);
 
     let chargeId: string;
+    let timeout: NodeJS.Timeout | undefined;
     try {
       const result = await Promise.race([
         this.provider.charge(totalCents, token),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('provider timeout')), 2000)),
+        new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error('provider timeout')), 2000); }),
       ]);
       chargeId = result.chargeId;
     } catch (e) {
       await this.db.pool.query(`UPDATE orders SET status = 'failed' WHERE id = $1`, [orderId]);
       await this.release(order.event_id, items.map((i) => Number(i.seat_id)));
       throw new ConflictException(`payment failed: ${(e as Error).message}`);
+    } finally {
+      clearTimeout(timeout);
     }
 
     await this.db.pool.query(`UPDATE orders SET status = 'paid', charge_id = $2, total_cents = $3 WHERE id = $1`, [orderId, chargeId, totalCents]);
-    await this.db.pool.query(`UPDATE seats SET status = 'sold' WHERE id = ANY($1)`, [items.map((i) => Number(i.seat_id))]);
-    await this.audit(order.event_id, 'seat.sold', { orderId, count: items.length });
-    await this.db.pool.query(`INSERT INTO outbox (type, payload) VALUES ('order.paid', $1)`, [JSON.stringify({ orderId, totalCents })]);
+    await this.db.tx(async client => {
+      const paid = await client.query("SELECT id FROM orders WHERE id = $1 AND status = 'paid' FOR UPDATE", [orderId]);
+      if (!paid.rowCount || !items.length) throw new ConflictException('sale no longer valid');
+      const ids = items.map(i => i.seat_id);
+      const args = [order.event_id, orderId, ids];
+      const owned = `event_id = $1 AND order_id = $2 AND id = ANY($3) AND status = 'held'`;
+      const locked = await client.query(`SELECT id FROM seats WHERE ${owned} ORDER BY id FOR UPDATE`, args);
+      if (locked.rows.length !== ids.length) throw new ConflictException('incomplete sale');
+      const sold = await client.query(`UPDATE seats SET status = 'sold' WHERE ${owned} RETURNING id`, args);
+      const updated = new Set(sold.rows.map(s => s.id));
+      if (updated.size !== ids.length || !ids.every(id => updated.has(id))) throw new ConflictException('incomplete sale');
+      await this.audit(client, order.event_id, 'seat.sold', { orderId, count: updated.size });
+      await client.query(`INSERT INTO outbox (type, payload) VALUES ('order.paid', $1)`, [JSON.stringify({ orderId, totalCents })]);
+    });
     const response = { orderId, status: 'paid', chargeId, totalCents };
     if (idempotencyKey) {
       await this.db.pool.query(`INSERT INTO idempotency_keys (key, response) VALUES ($1, $2)`, [idempotencyKey, JSON.stringify(response)]);
@@ -117,23 +138,30 @@ export class OrdersService {
   }
 
   async release(eventId: number, seatIds: number[]): Promise<void> {
-    await this.db.pool.query(`UPDATE seats SET status = 'available', order_id = NULL WHERE id = ANY($1)`, [seatIds]);
-    await this.audit(eventId, 'seat.released', { count: seatIds.length });
-    await this.offerToWaitlist(eventId);
-    this.streams.publish(eventId);
+    const changed = await this.db.tx(async client => {
+      const { rows } = await client.query(
+        `UPDATE seats SET status = 'available', order_id = NULL
+         WHERE id = ANY($1) AND status <> 'available' RETURNING id`, [seatIds],
+      );
+      if (!rows.length) return false;
+      await this.audit(client, eventId, 'seat.released', { count: rows.length });
+      await this.offerToWaitlist(client, eventId);
+      return true;
+    });
+    if (changed) this.streams.publish(eventId);
   }
 
-  async audit(eventId: number, type: string, payload: Record<string, unknown>): Promise<void> {
-    await this.db.pool.query(`INSERT INTO audit_log (event_id, type, payload) VALUES ($1, $2, $3)`, [eventId, type, JSON.stringify(payload)]);
+  private async audit(client: PoolClient, eventId: number, type: string, payload: Record<string, unknown>): Promise<void> {
+    await client.query(`INSERT INTO audit_log (event_id, type, payload) VALUES ($1, $2, $3)`, [eventId, type, JSON.stringify(payload)]);
   }
 
-  private async offerToWaitlist(eventId: number): Promise<void> {
-    const { rows } = await this.db.pool.query<{ email: string }>(
+  private async offerToWaitlist(client: PoolClient, eventId: number): Promise<void> {
+    const { rows } = await client.query<{ email: string }>(
       `SELECT email FROM waitlist WHERE event_id = $1 ORDER BY created_at DESC LIMIT 1`,
       [eventId],
     );
     if (rows.length) {
-      await this.db.pool.query(`INSERT INTO outbox (type, payload) VALUES ('waitlist.offer', $1)`, [JSON.stringify({ eventId, email: rows[0].email })]);
+      await client.query(`INSERT INTO outbox (type, payload) VALUES ('waitlist.offer', $1)`, [JSON.stringify({ eventId, email: rows[0].email })]);
     }
   }
 }
