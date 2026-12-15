@@ -1,4 +1,4 @@
-FROM node:20-alpine
+FROM node:24-alpine
 WORKDIR /app
 COPY package.json package-lock.json* tsconfig.base.json ./
 COPY packages/reserve-core packages/reserve-core

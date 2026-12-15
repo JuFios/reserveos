@@ -1,9 +1,9 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnApplicationBootstrap } from '@nestjs/common';
 import { Db } from './db';
 import { OrdersService } from './orders.service';
 
 @Injectable()
-export class SweeperService implements OnModuleInit, OnModuleDestroy {
+export class SweeperService implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly logger = new Logger(SweeperService.name);
   private timer?: NodeJS.Timeout;
 
@@ -12,7 +12,7 @@ export class SweeperService implements OnModuleInit, OnModuleDestroy {
     private readonly orders: OrdersService,
   ) {}
 
-  onModuleInit(): void {
+  onApplicationBootstrap(): void {
     const every = Number(process.env.SWEEP_INTERVAL_MS ?? 1000);
     this.timer = setInterval(() => void this.sweep().catch((e: Error) => this.logger.error(e.message)), every);
   }

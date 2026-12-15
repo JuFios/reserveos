@@ -11,4 +11,8 @@ async function bootstrap() {
   // eslint-disable-next-line no-console
   console.log(`reserveos api listening on ${port}`);
 }
-bootstrap();
+bootstrap().catch((error: unknown) => {
+  // Nested PostgreSQL errors can include the entire failing row.
+  console.error(error instanceof Error ? error.stack : 'API startup failed');
+  process.exit(1);
+});

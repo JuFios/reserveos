@@ -1,85 +1,31 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { join } from 'node:path';
 import { Pool, PoolClient } from 'pg';
-
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS events (
-  id serial PRIMARY KEY,
-  name text NOT NULL,
-  base_price_cents integer NOT NULL
-);
-CREATE TABLE IF NOT EXISTS orders (
-  id bigserial PRIMARY KEY,
-  event_id integer NOT NULL REFERENCES events (id),
-  email text NOT NULL,
-  status text NOT NULL,
-  total_cents integer NOT NULL,
-  charge_id text,
-  expires_at timestamptz NOT NULL,
-  created_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS seats (
-  id bigserial PRIMARY KEY,
-  event_id integer NOT NULL REFERENCES events (id),
-  label text NOT NULL,
-  status text NOT NULL DEFAULT 'available',
-  order_id bigint,
-  UNIQUE (event_id, label)
-);
-CREATE TABLE IF NOT EXISTS order_items (
-  order_id bigint NOT NULL REFERENCES orders (id),
-  seat_id bigint NOT NULL REFERENCES seats (id),
-  price_cents integer NOT NULL,
-  PRIMARY KEY (order_id, seat_id)
-);
-CREATE TABLE IF NOT EXISTS idempotency_keys (
-  key text PRIMARY KEY,
-  response jsonb NOT NULL,
-  created_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS provider_charges (
-  id text PRIMARY KEY,
-  reference text,
-  amount_cents integer NOT NULL,
-  refunded_cents integer NOT NULL DEFAULT 0,
-  created_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS waitlist (
-  id bigserial PRIMARY KEY,
-  event_id integer NOT NULL,
-  email text NOT NULL,
-  created_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS audit_log (
-  id bigserial PRIMARY KEY,
-  event_id integer NOT NULL,
-  type text NOT NULL,
-  payload jsonb NOT NULL DEFAULT '{}',
-  created_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS availability (
-  event_id integer PRIMARY KEY,
-  available integer NOT NULL
-);
-CREATE TABLE IF NOT EXISTS projector_state (
-  name text PRIMARY KEY,
-  last_id bigint NOT NULL
-);
-CREATE TABLE IF NOT EXISTS outbox (
-  id bigserial PRIMARY KEY,
-  type text NOT NULL,
-  payload jsonb NOT NULL,
-  created_at timestamptz NOT NULL DEFAULT now(),
-  sent_at timestamptz
-);
-`;
+import { inTransaction, migrate } from './migrations';
 
 @Injectable()
 export class Db implements OnModuleInit, OnModuleDestroy {
   readonly pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 10 });
 
   async onModuleInit(): Promise<void> {
-    await this.pool.query(SCHEMA);
-    if (process.env.SEED_DEMO === 'true') await this.seed();
+    const client = await this.pool.connect();
+    let unlocked = false;
+    try {
+      await client.query("SELECT pg_advisory_lock(hashtext('reserveos.startup'))");
+      await migrate(client, join(__dirname, '../migrations'));
+      if (process.env.SEED_DEMO === 'true') {
+        await inTransaction(client, async () => {
+          const { rowCount } = await client.query('SELECT 1 FROM events LIMIT 1');
+          if (!rowCount) await this.insertEvent(client, 'Summer Fest', 10, 10, 5000);
+        });
+      }
+      const { rows } = await client.query("SELECT pg_advisory_unlock(hashtext('reserveos.startup')) AS unlocked");
+      if (!rows[0].unlocked) throw new Error('Startup lock was not held');
+      unlocked = true;
+    } finally {
+      // On failure, closing the session releases its lock without masking the startup error.
+      client.release(!unlocked);
+    }
   }
 
   async onModuleDestroy(): Promise<void> {
@@ -102,22 +48,21 @@ export class Db implements OnModuleInit, OnModuleDestroy {
   }
 
   async createEvent(name: string, rows: number, cols: number, basePriceCents: number): Promise<number> {
-    const { rows: ev } = await this.pool.query<{ id: number }>(
+    return this.insertEvent(this.pool, name, rows, cols, basePriceCents);
+  }
+
+  private async insertEvent(db: Pool | PoolClient, name: string, rows: number, cols: number, basePriceCents: number): Promise<number> {
+    const { rows: ev } = await db.query<{ id: number }>(
       `INSERT INTO events (name, base_price_cents) VALUES ($1, $2) RETURNING id`,
       [name, basePriceCents],
     );
     const id = ev[0].id;
-    await this.pool.query(
+    await db.query(
       `INSERT INTO seats (event_id, label)
        SELECT $1, chr(64 + r) || c FROM generate_series(1, $2::int) r, generate_series(1, $3::int) c`,
       [id, rows, cols],
     );
-    await this.pool.query(`INSERT INTO availability (event_id, available) VALUES ($1, $2)`, [id, rows * cols]);
+    await db.query(`INSERT INTO availability (event_id, available) VALUES ($1, $2)`, [id, rows * cols]);
     return id;
-  }
-
-  private async seed(): Promise<void> {
-    const { rowCount } = await this.pool.query(`SELECT 1 FROM events LIMIT 1`);
-    if (!rowCount) await this.createEvent('Summer Fest', 10, 10, 5000);
   }
 }
