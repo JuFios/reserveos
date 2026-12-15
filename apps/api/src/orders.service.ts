@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, GoneException, Injectable, NotFoundException } from '@nestjs/common';
-import { HOLD_TTL_MS, MAX_SEATS_PER_ORDER, orderTotal, seatPrice } from '@reserveos/core';
+import { HOLD_TTL_MS, normalizeEmail, orderTotal, parseSeatIds, seatPrice } from '@reserveos/core';
 import { PoolClient } from 'pg';
 import { Db } from './db';
 import { ProviderService } from './provider.service';
@@ -24,11 +24,11 @@ export class OrdersService {
     return Array(seatCount).fill(price);
   }
 
-  async hold(eventId: number, email: string, seatIds: number[]) {
-    if (!Array.isArray(seatIds) || seatIds.length === 0 || seatIds.length > MAX_SEATS_PER_ORDER) {
-      throw new BadRequestException(`seatIds must contain 1-${MAX_SEATS_PER_ORDER} seats`);
-    }
-    if (typeof email !== 'string' || !email.includes('@')) throw new BadRequestException('email');
+  async hold(eventId: number, rawEmail: unknown, rawIds: unknown) {
+    const seatIds = parseSeatIds(rawIds);
+    if (!seatIds) throw new BadRequestException('Choose 1 to 8 distinct seats');
+    const email = normalizeEmail(rawEmail);
+    if (!email) throw new BadRequestException('Enter a valid email address');
 
     const { rows: seats } = await this.db.pool.query<{ id: string; status: string }>(
       `SELECT id, status FROM seats WHERE event_id = $1 AND id = ANY($2)`,

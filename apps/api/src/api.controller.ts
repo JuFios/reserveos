@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, ForbiddenException, Get, Headers, Param, ParseIntPipe, Post, Res } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Headers, NotFoundException, Param, ParseIntPipe, Post, Res } from '@nestjs/common';
 import { verify } from '@reserveos/core';
 import type { Response } from 'express';
 import { Db } from './db';
@@ -51,8 +51,9 @@ export class ApiController {
   }
 
   @Post('events/:id/holds')
-  hold(@Param('id', ParseIntPipe) id: number, @Body() body: { email: string; seatIds: number[] }) {
-    return this.orders.hold(id, body?.email, body?.seatIds);
+  hold(@Param('id') id: string, @Body() body: { email?: unknown; seatIds?: unknown }) {
+    if (!/^\d+$/.test(id) || Number(id) < 1 || Number(id) > 2147483647) throw new NotFoundException('event');
+    return this.orders.hold(Number(id), body?.email, body?.seatIds);
   }
 
   @Post('orders/:id/pay')

@@ -67,6 +67,12 @@ Event creation requires a name of 1–200 characters without NUL, 1–26 rows,
 | POST | `/webhooks/payment` | processor callbacks |
 | POST | `/admin/events`, `/admin/projector/run` | header `x-admin-key` |
 
+A hold accepts 1–8 distinct positive safe integers, including decimal strings
+from the seat map. Email addresses are trimmed and lowercased, with one @ between
+nonempty parts, no internal whitespace or control characters and at most 254
+Unicode code points. Invalid input returns 400, a missing event or seat returns
+404 and a conflict returns 409. A refusal keeps the selection on the event page.
+
 ## Checks
 
 Use Node.js 24 LTS and a dedicated PostgreSQL 16 test database. The test role needs permission to
