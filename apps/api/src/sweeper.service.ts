@@ -1,4 +1,5 @@
 import { Injectable, Logger, OnModuleDestroy, OnApplicationBootstrap } from '@nestjs/common';
+import { StreamService } from './stream.service';
 import { Db } from './db';
 import { OrdersService } from './orders.service';
 
@@ -10,6 +11,7 @@ export class SweeperService implements OnApplicationBootstrap, OnModuleDestroy {
   constructor(
     private readonly db: Db,
     private readonly orders: OrdersService,
+    private readonly streams: StreamService,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -26,8 +28,8 @@ export class SweeperService implements OnApplicationBootstrap, OnModuleDestroy {
       `UPDATE orders SET status = 'expired' WHERE status = 'held' AND expires_at < now() RETURNING id, event_id`,
     );
     for (const o of rows) {
-      const { rows: items } = await this.db.pool.query<{ seat_id: string }>(`SELECT seat_id FROM order_items WHERE order_id = $1`, [o.id]);
-      await this.orders.release(o.event_id, items.map((i) => Number(i.seat_id)));
+      const released = await this.db.tx(client => this.orders.release(client, o.event_id, o.id));
+      if (released) this.streams.publish(o.event_id);
     }
     return rows.length;
   }

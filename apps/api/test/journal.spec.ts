@@ -38,6 +38,7 @@ it.each(['held', 'released', 'sold'])('rolls back the seat change if seat.%s can
     : type === 'sold' ? await pay(f, order.orderId) : await f.post(`/orders/${order.orderId}/cancel`, {});
   expect(response.status).toBe(500);
   expect(await snapshot()).toEqual(before);
+  if (type === 'released') expect((await (await f.get(`/orders/${order.orderId}`)).json()).status).toBe('held');
 });
 
 it('records a single release and offer across three cancellations', async () => {

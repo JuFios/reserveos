@@ -1,3 +1,5 @@
+import { Db } from '../src/db';
+import { OrdersService } from '../src/orders.service';
 import { ProviderError, ProviderService } from '../src/provider.service';
 import { StreamService } from '../src/stream.service';
 import { SweeperService } from '../src/sweeper.service';
@@ -72,4 +74,19 @@ it('ignores a late provider failure after expiry and resale', async () => {
     barrier.resume();
     await payment;
   }
+});
+
+it('a stale release changes nothing, while the current owner can release once', async () => {
+  expect((await cancel(first)).status).toBe(201);
+  const { orderId, before } = await resell();
+  const released = await f.app.get(Db).tx(async client => {
+    await client.query('SELECT id FROM orders WHERE id = $1 FOR UPDATE', [first]);
+    return f.app.get(OrdersService).release(client, event.eventId, String(first));
+  });
+  expect(released).toBe(0);
+  expect(await state()).toEqual(before);
+  expect((await cancel(orderId)).status).toBe(201);
+  expect(await state()).toEqual({
+    seat: { status: 'available', order_id: null }, offers: 1, releases: 2, publications: before.publications + 1,
+  });
 });

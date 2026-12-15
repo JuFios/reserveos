@@ -124,3 +124,17 @@ sold seats before this hold. Round the fee once on the subtotal at 35/1000, also
 half up. With base 170 and three of ten taken, 195.5 becomes 196, plus 7 gives
 203 cents. All products and divisions use integers. Simultaneous holds may see
 the same demand. Each keeps its own quote.
+
+### Stale release after resale
+
+Run `npm test -w @reserveos/api -- --runInBand release.spec`. Cancelling an expired,
+failed or previously cancelled order, or resolving an old payment with a decline
+after expiry, freed the next buyer's sold seat and sent a spurious offer. Checking
+the old order status alone cannot establish current ownership.
+
+Cancellation rejects expired and failed orders before refund and rechecks under
+lock. Failure closes only a still-held order. Each local change locks the order,
+then its seats by ascending ID at READ COMMITTED. The update checks the event and
+current owner again. Release, journal and offer commit together. Provider calls
+remain outside transactions. Refund amounts, repeat refunds and races during the
+provider call still need the payment saga.

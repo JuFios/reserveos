@@ -86,8 +86,13 @@ export class OrdersService {
       ]);
       chargeId = result.chargeId;
     } catch (e) {
-      await this.db.pool.query(`UPDATE orders SET status = 'failed' WHERE id = $1`, [orderId]);
-      await this.release(order.event_id, items.map((i) => Number(i.seat_id)));
+      const released = await this.db.tx(async client => {
+        const failed = await client.query(
+          `UPDATE orders SET status = 'failed' WHERE id = $1 AND status = 'held' RETURNING id`, [orderId],
+        );
+        return failed.rowCount ? this.release(client, order.event_id, order.id) : 0;
+      });
+      if (released) this.streams.publish(order.event_id);
       throw new ConflictException(`payment failed: ${(e as Error).message}`);
     } finally {
       clearTimeout(timeout);
@@ -117,16 +122,21 @@ export class OrdersService {
   }
 
   async cancel(orderId: number, refundCents?: number) {
-    const { rows } = await this.db.pool.query<{ event_id: number; charge_id: string | null; total_cents: number }>(
-      `SELECT event_id, charge_id, total_cents FROM orders WHERE id = $1`,
-      [orderId],
-    );
+    const { rows } = await this.db.pool.query<{
+      id: string; event_id: number; status: string; charge_id: string | null; total_cents: number;
+    }>(`SELECT id, event_id, status, charge_id, total_cents FROM orders WHERE id = $1`, [orderId]);
     if (!rows.length) throw new NotFoundException();
     const order = rows[0];
+    if (order.status === 'expired' || order.status === 'failed') throw new ConflictException(`order is ${order.status}`);
     if (order.charge_id) await this.provider.refund(order.charge_id, refundCents ?? order.total_cents);
-    const { rows: items } = await this.db.pool.query<{ seat_id: string }>(`SELECT seat_id FROM order_items WHERE order_id = $1`, [orderId]);
-    await this.db.pool.query(`UPDATE orders SET status = 'cancelled' WHERE id = $1`, [orderId]);
-    await this.release(order.event_id, items.map((i) => Number(i.seat_id)));
+    const released = await this.db.tx(async client => {
+      const locked = await client.query('SELECT status FROM orders WHERE id = $1 FOR UPDATE', [order.id]);
+      if (locked.rows[0]?.status === 'cancelled') return 0;
+      if (locked.rows[0]?.status !== order.status) throw new ConflictException('order changed');
+      await client.query(`UPDATE orders SET status = 'cancelled' WHERE id = $1`, [order.id]);
+      return this.release(client, order.event_id, order.id);
+    });
+    if (released) this.streams.publish(order.event_id);
     return { orderId, status: 'cancelled' };
   }
 
@@ -136,18 +146,19 @@ export class OrdersService {
     return rows[0];
   }
 
-  async release(eventId: number, seatIds: number[]): Promise<void> {
-    const changed = await this.db.tx(async client => {
-      const { rows } = await client.query(
-        `UPDATE seats SET status = 'available', order_id = NULL
-         WHERE id = ANY($1) AND status <> 'available' RETURNING id`, [seatIds],
-      );
-      if (!rows.length) return false;
-      await this.audit(client, eventId, 'seat.released', { count: rows.length });
-      await this.offerToWaitlist(client, eventId);
-      return true;
-    });
-    if (changed) this.streams.publish(eventId);
+  async release(client: PoolClient, eventId: number, orderId: string): Promise<number> {
+    const { rows } = await client.query(
+      `WITH owned AS (
+         SELECT id FROM seats WHERE event_id = $1 AND order_id = $2 ORDER BY id FOR UPDATE
+       )
+       UPDATE seats SET status = 'available', order_id = NULL
+       WHERE id IN (SELECT id FROM owned) AND event_id = $1 AND order_id = $2 AND status <> 'available'
+       RETURNING id`, [eventId, orderId],
+    );
+    if (!rows.length) return 0;
+    await this.audit(client, eventId, 'seat.released', { orderId, count: rows.length });
+    await this.offerToWaitlist(client, eventId);
+    return rows.length;
   }
 
   private async audit(client: PoolClient, eventId: number, type: string, payload: Record<string, unknown>): Promise<void> {
