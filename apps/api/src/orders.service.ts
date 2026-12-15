@@ -1,9 +1,11 @@
 import { BadRequestException, ConflictException, GoneException, Injectable, NotFoundException } from '@nestjs/common';
-import { HOLD_TTL_MS, normalizeEmail, orderTotal, parseSeatIds, seatPrice } from '@reserveos/core';
+import { allocateSlots, HOLD_TTL_MS, normalizeEmail, orderTotal, parseSeatIds, seatPrice } from '@reserveos/core';
 import { PoolClient } from 'pg';
 import { Db } from './db';
 import { ProviderService } from './provider.service';
 import { StreamService } from './stream.service';
+
+const CUSTOMER_LIMIT = 'seat limit per customer exceeded';
 
 @Injectable()
 export class OrdersService {
@@ -33,12 +35,21 @@ export class OrdersService {
     const hold = await this.db.tx(async client => {
       const { rows: [identity] } = await client.query('SELECT canonical_order_email($1) AS email', [rawEmail]);
       if (identity.email !== email) throw new BadRequestException('Unsupported email casing');
+      await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [eventId, identity.email]);
       const { rows: seats } = await client.query<{ id: string; status: string }>(
         `SELECT id, status FROM seats WHERE event_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE`,
         [eventId, seatIds],
       );
       if (seats.length !== seatIds.length) throw new NotFoundException('seat');
       if (seats.some(s => s.status !== 'available')) throw new ConflictException('seat not available');
+
+      // A new READ COMMITTED snapshot sees any hold that finished while we waited.
+      const used = await client.query<{ customer_slot: number }>(
+        `SELECT customer_slot FROM order_items WHERE event_id = $1 AND email = $2 AND active`,
+        [eventId, identity.email],
+      );
+      const slots = allocateSlots(used.rows.map(r => r.customer_slot), seats.length);
+      if (!slots) throw new ConflictException(CUSTOMER_LIMIT);
 
       const prices = await this.currentPrices(client, eventId, seats.length);
       const quote = orderTotal(prices);
@@ -50,8 +61,8 @@ export class OrdersService {
       const orderId = Number(order.id);
       for (const [i, seat] of seats.entries()) {
         const inserted = await client.query(
-          `INSERT INTO order_items (order_id, seat_id, price_cents, event_id, email, active)
-           VALUES ($1, $2, $3, $4, $5, true)`, [order.id, seat.id, prices[i], eventId, identity.email],
+          `INSERT INTO order_items (order_id, seat_id, price_cents, event_id, email, active, customer_slot)
+           VALUES ($1, $2, $3, $4, $5, true, $6)`, [order.id, seat.id, prices[i], eventId, identity.email, slots[i]],
         );
         if (inserted.rowCount !== 1) throw new ConflictException('seat not available');
       }
@@ -65,6 +76,7 @@ export class OrdersService {
     }).catch((error: unknown) => {
       const { code, constraint } = error as { code?: string; constraint?: string };
       if (code === '23505' && constraint === 'order_items_active_seat') throw new ConflictException('seat not available');
+      if (code === '23505' && constraint === 'order_items_active_customer_slot') throw new ConflictException(CUSTOMER_LIMIT);
       throw error;
     });
     this.streams.publish(eventId);

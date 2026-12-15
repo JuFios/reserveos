@@ -12,9 +12,9 @@ async function order(eventId: number, email: string, status = 'held') {
   return result.rows[0].id;
 }
 
-function item(orderId: string, eventId: number, email: string, seatId: string, active = true) {
-  return f.pool.query(`INSERT INTO order_items(order_id,event_id,email,seat_id,active,price_cents)
-    VALUES ($1,$2,$3,$4,$5,5000)`, [orderId, eventId, email, seatId, active]);
+function item(orderId: string, eventId: number, email: string, seatId: string, active = true, slot = 1) {
+  return f.pool.query(`INSERT INTO order_items(order_id,event_id,email,seat_id,active,customer_slot,price_cents)
+    VALUES ($1,$2,$3,$4,$5,$6,5000)`, [orderId, eventId, email, seatId, active, slot]);
 }
 
 async function ownership() {
@@ -108,4 +108,27 @@ it.each(['order_items', 'seats'])('requires all rows even when a trigger skips a
   expect(result.status).toBe(409);
   expect(await ownership()).toEqual(before);
   expect((await f.pool.query('SELECT id FROM audit_log')).rows).toEqual([]);
+});
+
+it('cannot move a ninth seat through a different event or reuse a live customer slot', async () => {
+  const a = await f.createEvent(1, 12);
+  const b = await f.createEvent(1, 1);
+  const email = 'a@x.io';
+  const { orderId } = await hold(f, { ...a, seatIds: a.seatIds.slice(0, 8) }, email);
+  const otherEvent = await order(b.eventId, email);
+  const otherOrder = await order(a.eventId, email);
+  const inactive = await order(a.eventId, email, 'expired');
+  await item(inactive, a.eventId, email, a.seatIds[9], false);
+  const before = await ownership();
+  await expect(item(otherEvent, b.eventId, email, a.seatIds[8]))
+    .rejects.toMatchObject({ code: '23503', constraint: 'order_items_seat_event_fk' });
+  for (const slot of [0, 9]) {
+    await expect(item(otherOrder, a.eventId, email, a.seatIds[8], true, slot))
+      .rejects.toMatchObject({ code: '23514', constraint: 'order_items_slot_range' });
+  }
+  const limit = { code: '23505', constraint: 'order_items_active_customer_slot' };
+  await expect(item(otherOrder, a.eventId, email, a.seatIds[8])).rejects.toMatchObject(limit);
+  await expect(item(String(orderId), a.eventId, email, a.seatIds[8])).rejects.toMatchObject(limit);
+  await expect(f.pool.query("UPDATE orders SET status='held' WHERE id=$1", [inactive])).rejects.toMatchObject(limit);
+  expect(await ownership()).toEqual(before);
 });

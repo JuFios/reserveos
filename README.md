@@ -65,6 +65,12 @@ After validation, active items rebuild the map. Paid seats become sold, other
 active seats become held, and unowned seats become available. Historical charges
 and item prices stay unchanged, even when an old paid total differs.
 
+Migration `004` numbers active items in order and seat ID order for each event
+and normalized address. Inactive items are numbered within each past order.
+Slot nine stops the migration with `order_items_slot_range` and leaves 003 in
+place. Resolve excess ownership using verified records and retry. No purchase
+is silently reassigned or discarded.
+
 ## API
 
 Event creation requires a name of 1–200 characters without NUL, 1–26 rows,
@@ -105,6 +111,22 @@ and drops it during cleanup. Tests fail if `DATABASE_URL` is missing.
 ## Your task
 
 See `ЗАВДАННЯ.md`.
+
+## Customer limits
+
+Each order and each email address can hold or own up to eight seats per event.
+Before taking seat locks, a hold takes a transaction advisory lock keyed by the
+event ID and a hash of the canonical address. A hash collision only makes two
+customers wait. After locking seats, a fresh READ COMMITTED query sees the
+previous holder's committed slots. The lowest free slots go to seats in ID order.
+A request that does not fit returns 409 without taking any seats.
+
+A count alone would race. A range check and a partial unique index on event,
+email and slot enforce the bound even for direct inserts. Paid seats count.
+Expiry, failure and cancellation free slots by cascade at commit. A past deadline
+alone does not free them until the sweep. Addresses are unverified. One person
+can use multiple addresses, and another person can temporarily consume a quota.
+A production service could verify addresses or add a per-card limit.
 
 ## Found issues
 

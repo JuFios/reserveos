@@ -1,4 +1,8 @@
-import { BadRequestException, Body, Controller, ForbiddenException, Get, Headers, NotFoundException, Param, ParseIntPipe, Post, Res } from '@nestjs/common';
+import {
+  ArgumentsHost, BadRequestException, Body, Catch, Controller, ExceptionFilter, ForbiddenException, Get,
+  Headers, Logger, NotFoundException, Param, ParseIntPipe, Post, Res, UseFilters,
+} from '@nestjs/common';
+import { DatabaseError } from 'pg';
 import { verify } from '@reserveos/core';
 import type { Response } from 'express';
 import { Db } from './db';
@@ -10,6 +14,16 @@ function requireAdmin(key: string | undefined): void {
   if (key !== (process.env.ADMIN_KEY ?? 'admin')) throw new ForbiddenException();
 }
 
+// Nest's default exception handler logs the raw PostgreSQL message and stack.
+@Catch(DatabaseError)
+class DatabaseErrorFilter implements ExceptionFilter {
+  catch(error: DatabaseError, host: ArgumentsHost) {
+    Logger.error({ message: 'Database request failed', code: error.code });
+    host.switchToHttp().getResponse<Response>().status(500).json({ statusCode: 500, message: 'Internal server error' });
+  }
+}
+
+@UseFilters(DatabaseErrorFilter)
 @Controller()
 export class ApiController {
   constructor(

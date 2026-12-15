@@ -30,3 +30,13 @@ export function parseSeatIds(value: unknown): number[] | null {
   }
   return [...ids];
 }
+
+export const MAX_SEATS_PER_CUSTOMER = 8;
+
+export function allocateSlots(used: readonly number[], count: number): number[] | null {
+  const slots: number[] = [];
+  for (let slot = 1; slot <= MAX_SEATS_PER_CUSTOMER && slots.length < count; slot++) {
+    if (!used.includes(slot)) slots.push(slot);
+  }
+  return slots.length === count ? slots : null;
+}

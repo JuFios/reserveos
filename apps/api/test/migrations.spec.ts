@@ -319,3 +319,41 @@ it('charges a complete pre-upgrade hold at its stored total after demand changes
     await f.close();
   }
 });
+
+it.each([
+  ['\t A@X.io\t', 'a@x.io'],
+  ['\u0406\u0420\u0410@x.io', '\u0456\u0440\u0430@x.io'],
+])('shares the limit across an upgrade for address case %#', async (raw, canonical) => {
+  const db = await legacyDatabase();
+  await legacyOrder(db.pool, raw, [8, 6, 7, 5, 4, 3, 2, 1], 41400);
+  const f = await startReservations(Promise.resolve(db));
+  try {
+    const before = await snapshot(f.pool);
+    const res = await f.post('/events/1/holds', { email: canonical, seatIds: ['9'] });
+    expect(res.status).toBe(409);
+    expect(await snapshot(f.pool)).toEqual(before);
+    const items = await f.pool.query('SELECT email, customer_slot FROM order_items WHERE active ORDER BY seat_id');
+    expect(items.rows).toEqual(Array.from({ length: 8 }, (_, i) => ({ email: canonical, customer_slot: i + 1 })));
+  } finally {
+    await f.close();
+  }
+});
+
+it('rejects a ninth active slot at 004 and preserves unlimited past orders', async () => {
+  const { pool, close } = await legacyDatabase();
+  try {
+    await legacyOrder(pool, '\t A@X.io\t', [1, 2, 3, 4, 5, 6, 7, 8], 41400);
+    await legacyOrder(pool, 'a@x.io', [9]);
+    for (let i = 0; i < 10; i++) await legacyOrder(pool, 'a@x.io', [10], 5175, 'cancelled');
+    await upgrade(pool, 3);
+    await expectRollback(pool, 4, '23514 order_items_slot_range');
+    await pool.query("UPDATE orders SET email='b@x.io' WHERE id=2");
+    await upgrade(pool, 4);
+    await upgrade(pool, 4);
+    expect(await history(pool)).toEqual([1, 2, 3, 4]);
+    const slots = await pool.query('SELECT customer_slot FROM order_items ORDER BY order_id,seat_id');
+    expect(slots.rows.map(r => r.customer_slot)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, ...Array(11).fill(1)]);
+  } finally {
+    await close();
+  }
+});
