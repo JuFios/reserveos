@@ -1,0 +1,60 @@
+'use client';
+
+import { useParams, useRouter } from 'next/navigation';
+import { useEffect, useState } from 'react';
+import { API, api } from '../../api';
+
+interface Seat {
+  id: number;
+  label: string;
+  status: string;
+}
+
+export default function EventPage() {
+  const { id } = useParams<{ id: string }>();
+  const router = useRouter();
+  const [seats, setSeats] = useState<Seat[]>([]);
+  const [selected, setSelected] = useState<number[]>([]);
+  const [email, setEmail] = useState('');
+
+  const load = () => api<Seat[]>(`/events/${id}/seats`).then(setSeats);
+
+  useEffect(() => {
+    void load();
+    const es = new EventSource(`${API}/events/${id}/stream`);
+    es.addEventListener('change', () => void load());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id]);
+
+  return (
+    <>
+      <h1>Pick seats</h1>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(10, 56px)', gap: 4 }}>
+        {seats.map((s) => (
+          <button
+            key={s.id}
+            disabled={s.status !== 'available'}
+            style={{ background: selected.includes(s.id) ? '#8bc34a' : undefined }}
+            onClick={() => setSelected((cur) => (cur.includes(s.id) ? cur.filter((x) => x !== s.id) : [...cur, s.id]))}
+          >
+            {s.label}
+          </button>
+        ))}
+      </div>
+      <p>
+        <input value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Email" />
+        <button
+          onClick={async () => {
+            const hold = await api<{ orderId: number }>(`/events/${id}/holds`, {
+              method: 'POST',
+              body: JSON.stringify({ email, seatIds: selected }),
+            });
+            router.push(`/orders/${hold.orderId}`);
+          }}
+        >
+          Hold {selected.length} seat(s)
+        </button>
+      </p>
+    </>
+  );
+}

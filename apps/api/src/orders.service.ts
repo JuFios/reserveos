@@ -1,0 +1,139 @@
+import { BadRequestException, ConflictException, GoneException, Injectable, NotFoundException } from '@nestjs/common';
+import { HOLD_TTL_MS, MAX_SEATS_PER_ORDER, orderTotal, seatPrice } from '@reserveos/core';
+import { Db } from './db';
+import { ProviderService } from './provider.service';
+import { StreamService } from './stream.service';
+
+@Injectable()
+export class OrdersService {
+  constructor(
+    private readonly db: Db,
+    private readonly provider: ProviderService,
+    private readonly streams: StreamService,
+  ) {}
+
+  private async currentPrices(eventId: number, seatCount: number): Promise<number[]> {
+    const { rows: ev } = await this.db.pool.query<{ base_price_cents: number }>(`SELECT base_price_cents FROM events WHERE id = $1`, [eventId]);
+    if (!ev.length) throw new NotFoundException('event');
+    const { rows } = await this.db.pool.query<{ total: string; sold: string }>(
+      `SELECT count(*) AS total, count(*) FILTER (WHERE status <> 'available') AS sold FROM seats WHERE event_id = $1`,
+      [eventId],
+    );
+    const ratio = Number(rows[0].sold) / Number(rows[0].total);
+    return Array.from({ length: seatCount }, () => seatPrice(ev[0].base_price_cents, ratio));
+  }
+
+  async hold(eventId: number, email: string, seatIds: number[]) {
+    if (!Array.isArray(seatIds) || seatIds.length === 0 || seatIds.length > MAX_SEATS_PER_ORDER) {
+      throw new BadRequestException(`seatIds must contain 1-${MAX_SEATS_PER_ORDER} seats`);
+    }
+    if (typeof email !== 'string' || !email.includes('@')) throw new BadRequestException('email');
+
+    const { rows: seats } = await this.db.pool.query<{ id: string; status: string }>(
+      `SELECT id, status FROM seats WHERE event_id = $1 AND id = ANY($2)`,
+      [eventId, seatIds],
+    );
+    if (seats.length !== seatIds.length) throw new NotFoundException('seat');
+    if (seats.some((s) => s.status !== 'available')) throw new ConflictException('seat not available');
+
+    const prices = await this.currentPrices(eventId, seatIds.length);
+    const quote = orderTotal(prices);
+    const expiresAt = new Date(Date.now() + HOLD_TTL_MS);
+    const { rows } = await this.db.pool.query<{ id: string }>(
+      `INSERT INTO orders (event_id, email, status, total_cents, expires_at) VALUES ($1, $2, 'held', $3, $4) RETURNING id`,
+      [eventId, email, quote.totalCents, expiresAt],
+    );
+    const orderId = Number(rows[0].id);
+    for (let i = 0; i < seatIds.length; i++) {
+      await this.db.pool.query(`INSERT INTO order_items (order_id, seat_id, price_cents) VALUES ($1, $2, $3)`, [orderId, seatIds[i], prices[i]]);
+    }
+    await this.db.pool.query(`UPDATE seats SET status = 'held', order_id = $1 WHERE id = ANY($2)`, [orderId, seatIds]);
+    await this.audit(eventId, 'seat.held', { orderId, count: seatIds.length });
+    this.streams.publish(eventId);
+    return { orderId, expiresAt, ...quote };
+  }
+
+  async pay(orderId: number, token: string, idempotencyKey: string | undefined) {
+    if (idempotencyKey) {
+      const prior = await this.db.pool.query<{ response: unknown }>(`SELECT response FROM idempotency_keys WHERE key = $1`, [idempotencyKey]);
+      if (prior.rowCount) return prior.rows[0].response;
+    }
+    const { rows } = await this.db.pool.query<{ id: string; event_id: number; status: string; expires_at: Date }>(
+      `SELECT id, event_id, status, expires_at FROM orders WHERE id = $1`,
+      [orderId],
+    );
+    if (!rows.length) throw new NotFoundException();
+    const order = rows[0];
+    if (order.status !== 'held') throw new ConflictException(`order is ${order.status}`);
+    if (order.expires_at.getTime() < Date.now()) throw new GoneException('hold expired');
+
+    const { rows: items } = await this.db.pool.query<{ seat_id: string }>(`SELECT seat_id FROM order_items WHERE order_id = $1`, [orderId]);
+    const prices = await this.currentPrices(order.event_id, items.length);
+    const { totalCents } = orderTotal(prices);
+
+    let chargeId: string;
+    try {
+      const result = await Promise.race([
+        this.provider.charge(totalCents, token),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('provider timeout')), 2000)),
+      ]);
+      chargeId = result.chargeId;
+    } catch (e) {
+      await this.db.pool.query(`UPDATE orders SET status = 'failed' WHERE id = $1`, [orderId]);
+      await this.release(order.event_id, items.map((i) => Number(i.seat_id)));
+      throw new ConflictException(`payment failed: ${(e as Error).message}`);
+    }
+
+    await this.db.pool.query(`UPDATE orders SET status = 'paid', charge_id = $2, total_cents = $3 WHERE id = $1`, [orderId, chargeId, totalCents]);
+    await this.db.pool.query(`UPDATE seats SET status = 'sold' WHERE id = ANY($1)`, [items.map((i) => Number(i.seat_id))]);
+    await this.audit(order.event_id, 'seat.sold', { orderId, count: items.length });
+    await this.db.pool.query(`INSERT INTO outbox (type, payload) VALUES ('order.paid', $1)`, [JSON.stringify({ orderId, totalCents })]);
+    const response = { orderId, status: 'paid', chargeId, totalCents };
+    if (idempotencyKey) {
+      await this.db.pool.query(`INSERT INTO idempotency_keys (key, response) VALUES ($1, $2)`, [idempotencyKey, JSON.stringify(response)]);
+    }
+    this.streams.publish(order.event_id);
+    return response;
+  }
+
+  async cancel(orderId: number, refundCents?: number) {
+    const { rows } = await this.db.pool.query<{ event_id: number; charge_id: string | null; total_cents: number }>(
+      `SELECT event_id, charge_id, total_cents FROM orders WHERE id = $1`,
+      [orderId],
+    );
+    if (!rows.length) throw new NotFoundException();
+    const order = rows[0];
+    if (order.charge_id) await this.provider.refund(order.charge_id, refundCents ?? order.total_cents);
+    const { rows: items } = await this.db.pool.query<{ seat_id: string }>(`SELECT seat_id FROM order_items WHERE order_id = $1`, [orderId]);
+    await this.db.pool.query(`UPDATE orders SET status = 'cancelled' WHERE id = $1`, [orderId]);
+    await this.release(order.event_id, items.map((i) => Number(i.seat_id)));
+    return { orderId, status: 'cancelled' };
+  }
+
+  async get(orderId: number) {
+    const { rows } = await this.db.pool.query(`SELECT id, event_id, email, status, total_cents, charge_id, expires_at FROM orders WHERE id = $1`, [orderId]);
+    if (!rows.length) throw new NotFoundException();
+    return rows[0];
+  }
+
+  async release(eventId: number, seatIds: number[]): Promise<void> {
+    await this.db.pool.query(`UPDATE seats SET status = 'available', order_id = NULL WHERE id = ANY($1)`, [seatIds]);
+    await this.audit(eventId, 'seat.released', { count: seatIds.length });
+    await this.offerToWaitlist(eventId);
+    this.streams.publish(eventId);
+  }
+
+  async audit(eventId: number, type: string, payload: Record<string, unknown>): Promise<void> {
+    await this.db.pool.query(`INSERT INTO audit_log (event_id, type, payload) VALUES ($1, $2, $3)`, [eventId, type, JSON.stringify(payload)]);
+  }
+
+  private async offerToWaitlist(eventId: number): Promise<void> {
+    const { rows } = await this.db.pool.query<{ email: string }>(
+      `SELECT email FROM waitlist WHERE event_id = $1 ORDER BY created_at DESC LIMIT 1`,
+      [eventId],
+    );
+    if (rows.length) {
+      await this.db.pool.query(`INSERT INTO outbox (type, payload) VALUES ('waitlist.offer', $1)`, [JSON.stringify({ eventId, email: rows[0].email })]);
+    }
+  }
+}
