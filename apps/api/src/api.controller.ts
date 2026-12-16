@@ -1,4 +1,8 @@
-import { BadRequestException, Body, Controller, ForbiddenException, Get, Headers, Param, ParseIntPipe, Post, Res } from '@nestjs/common';
+import {
+  ArgumentsHost, BadRequestException, Body, Catch, Controller, ExceptionFilter, ForbiddenException, Get,
+  Headers, Logger, NotFoundException, Param, ParseIntPipe, Post, Res, UseFilters,
+} from '@nestjs/common';
+import { DatabaseError } from 'pg';
 import { verify } from '@reserveos/core';
 import type { Response } from 'express';
 import { Db } from './db';
@@ -10,6 +14,16 @@ function requireAdmin(key: string | undefined): void {
   if (key !== (process.env.ADMIN_KEY ?? 'admin')) throw new ForbiddenException();
 }
 
+// Nest's default exception handler logs the raw PostgreSQL message and stack.
+@Catch(DatabaseError)
+class DatabaseErrorFilter implements ExceptionFilter {
+  catch(error: DatabaseError, host: ArgumentsHost) {
+    Logger.error({ message: 'Database request failed', code: error.code });
+    host.switchToHttp().getResponse<Response>().status(500).json({ statusCode: 500, message: 'Internal server error' });
+  }
+}
+
+@UseFilters(DatabaseErrorFilter)
 @Controller()
 export class ApiController {
   constructor(
@@ -51,8 +65,9 @@ export class ApiController {
   }
 
   @Post('events/:id/holds')
-  hold(@Param('id', ParseIntPipe) id: number, @Body() body: { email: string; seatIds: number[] }) {
-    return this.orders.hold(id, body?.email, body?.seatIds);
+  hold(@Param('id') id: string, @Body() body: { email?: unknown; seatIds?: unknown }) {
+    if (!/^\d+$/.test(id) || Number(id) < 1 || Number(id) > 2147483647) throw new NotFoundException('event');
+    return this.orders.hold(Number(id), body?.email, body?.seatIds);
   }
 
   @Post('orders/:id/pay')
@@ -90,7 +105,13 @@ export class ApiController {
     @Body() body: { name: string; rows: number; cols: number; basePriceCents: number },
   ) {
     requireAdmin(key);
-    return { id: await this.db.createEvent(body.name, body.rows, body.cols, body.basePriceCents) };
+    const { name, rows, cols, basePriceCents } = body ?? {};
+    const inRange = (value: number, max: number) => Number.isInteger(value) && value >= 1 && value <= max;
+    if (typeof name !== 'string' || !name.length || Array.from(name).length > 200 || name.includes('\0') ||
+        !inRange(rows, 26) || !inRange(cols, 200) || !inRange(basePriceCents, 10_000_000)) {
+      throw new BadRequestException('invalid event');
+    }
+    return { id: await this.db.createEvent(name, rows, cols, basePriceCents) };
   }
 
   @Post('admin/projector/run')
